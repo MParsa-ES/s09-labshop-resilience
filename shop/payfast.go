@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"strconv"
@@ -51,6 +52,7 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
 
 	result := Unavailable
+	everUnknown := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		key := newID() // PayFast requires an Idempotency-Key
 		code, err := p.post(ctx, key, body)
@@ -58,22 +60,51 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 		case err == nil && (code == http.StatusCreated || code == http.StatusOK):
 			return Charged
 		case err == nil && code == http.StatusPaymentRequired:
-			result = Declined
+			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
+			return Declined
+		case err != nil && refused(err):
+			result = Unavailable
 		case err != nil:
+			everUnknown = true
 			result = Unknown
 		default:
 			result = Unavailable
 		}
 
-		if attempt == maxAttempts {
+		if !retryable(code, err) || attempt == maxAttempts {
 			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
 			break
 		}
-		wait := time.Second
+		wait := backoff(attempt)
 		log.Printf("payfast order=%d attempt=%d result=%s next_wait=%dms", orderID, attempt, describe(code, err), wait.Milliseconds())
 		time.Sleep(wait)
 	}
+	if everUnknown {
+		return Unknown
+	}
 	return result
+}
+
+func retryable(code int, err error) bool {
+	if err != nil {
+		return true
+	}
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// backoff implements exponential backoff with full jitter:
+// random(0, min(1s, 200ms * 2^(attempt-1)))
+func backoff(attempt int) time.Duration {
+	delay := (200 * time.Millisecond) << (attempt - 1)
+	if delay > time.Second {
+		delay = time.Second
+	}
+	return time.Duration(mrand.Int63n(int64(delay)))
 }
 
 // Find tells whether PayFast holds a successful charge for this order.
