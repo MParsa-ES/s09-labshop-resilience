@@ -33,8 +33,16 @@ type PayFast struct {
 	client *http.Client
 }
 
-func NewPayFast(base string) *PayFast {
-	return &PayFast{base: base, client: &http.Client{}}
+func NewPayFast(base string, timeout time.Duration) *PayFast {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: timeout}).DialContext
+	return &PayFast{
+		base: base,
+		client: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		},
+	}
 }
 
 // Charge charges the card for one order.
