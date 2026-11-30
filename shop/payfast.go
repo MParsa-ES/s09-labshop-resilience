@@ -51,10 +51,10 @@ func NewPayFast(base string, timeout time.Duration) *PayFast {
 func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, card string) ChargeResult {
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
 
+	key := newID() // PayFast requires an Idempotency-Key
 	result := Unavailable
 	everUnknown := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		key := newID() // PayFast requires an Idempotency-Key
 		code, err := p.post(ctx, key, body)
 		switch {
 		case err == nil && (code == http.StatusCreated || code == http.StatusOK):
