@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -27,11 +28,81 @@ const (
 	Unknown                         // the request may have reached PayFast, but no answer came back
 )
 
-const maxAttempts = 3
+const (
+	maxAttempts        = 3
+	cbFailureThreshold = 2
+	cbOpenDuration     = 5 * time.Second
+)
+
+type cbState int
+
+const (
+	cbClosed cbState = iota
+	cbOpen
+	cbHalfOpen
+)
+
+type circuitBreaker struct {
+	mu            sync.Mutex
+	state         cbState
+	failures      int
+	openUntil     time.Time
+	probeInFlight bool
+}
+
+func (cb *circuitBreaker) allow() bool {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	switch cb.state {
+	case cbClosed:
+		return true
+	case cbOpen:
+		if time.Now().Before(cb.openUntil) {
+			return false
+		}
+		cb.state = cbHalfOpen
+		cb.probeInFlight = true
+		return true
+	case cbHalfOpen:
+		if cb.probeInFlight {
+			return false
+		}
+		cb.probeInFlight = true
+		return true
+	default:
+		return true
+	}
+}
+
+func (cb *circuitBreaker) recordSuccess() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	cb.state = cbClosed
+	cb.failures = 0
+	cb.probeInFlight = false
+}
+
+func (cb *circuitBreaker) recordFailure() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == cbHalfOpen {
+		cb.state = cbOpen
+		cb.openUntil = time.Now().Add(cbOpenDuration)
+		cb.probeInFlight = false
+		return
+	}
+	cb.failures++
+	if cb.failures >= cbFailureThreshold {
+		cb.state = cbOpen
+		cb.openUntil = time.Now().Add(cbOpenDuration)
+		cb.probeInFlight = false
+	}
+}
 
 type PayFast struct {
 	base   string
 	client *http.Client
+	cb     circuitBreaker
 }
 
 func NewPayFast(base string, timeout time.Duration) *PayFast {
@@ -49,6 +120,11 @@ func NewPayFast(base string, timeout time.Duration) *PayFast {
 // Charge charges the card for one order.
 // PayFast is sometimes flaky on the café wifi, so we try a few times.
 func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, card string) ChargeResult {
+	if !p.cb.allow() {
+		log.Printf("payfast order=%d circuit=open fast_fail=503", orderID)
+		return Unavailable
+	}
+
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
 
 	key := newID() // PayFast requires an Idempotency-Key
@@ -58,8 +134,10 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 		code, err := p.post(ctx, key, body)
 		switch {
 		case err == nil && (code == http.StatusCreated || code == http.StatusOK):
+			p.cb.recordSuccess()
 			return Charged
 		case err == nil && code == http.StatusPaymentRequired:
+			p.cb.recordSuccess()
 			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
 			return Declined
 		case err != nil && refused(err):
@@ -79,6 +157,7 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 		log.Printf("payfast order=%d attempt=%d result=%s next_wait=%dms", orderID, attempt, describe(code, err), wait.Milliseconds())
 		time.Sleep(wait)
 	}
+	p.cb.recordFailure()
 	if everUnknown {
 		return Unknown
 	}
