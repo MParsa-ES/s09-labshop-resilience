@@ -151,3 +151,19 @@ func handle(ctx context.Context, db *pgxpool.Pool, body []byte) error {
 	log.Printf("ticket for order=%d (item %d x%d)", ev.Data.OrderID, ev.Data.ItemID, ev.Data.Qty)
 	return nil
 }
+
+func env(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func healthcheck(port string) int {
+	c := http.Client{Timeout: 2 * time.Second}
+	resp, err := c.Get("http://localhost:" + port + "/ready")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
